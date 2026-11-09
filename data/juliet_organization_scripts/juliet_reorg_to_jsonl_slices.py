@@ -2,11 +2,13 @@
 """
 Scan subdirectories for C/C++ projects and emit JSONL entries with the following behavior:
 
-- If there is **snippets/sink_function_slice.c**: write **one** entry using that slice, with `function_name` set to the project name. The `target` is derived from the **project name suffix** (`_bad` -> 1, `_good` -> 0); if neither suffix is present, fall back to the GOOD/BAD function-name regex.
-- If there is **no `snippets/` directory**, or `snippets/` exists but **no** slice file: find **all** `.c`/`.cpp` files in the project, extract **every** defined function, and write **one entry per function**. In these cases, the `target` is also derived primarily from the **project name suffix**; if neither suffix is present, fall back to the function-name regex.
+- If there is **snippets/sink_function_slice.c**: write **one** entry using that slice, with `function_name` set to the project name. The `target` is derived from the **project name suffix** (`_bad` -> 1, `_good` -> 0); unknown project suffixes are rejected.
+- If there is **no `snippets/` directory**, or `snippets/` exists but **no** slice file: find **all** `.c`/`.cpp` files in the project, extract **every** defined function, and write **one entry per function**. In these cases, the `target` is also derived primarily from the **project name suffix**; unknown project suffixes are rejected.
 
 JSONL schema:
-  {"project": <subdir>, "function_name": <name>, "target": <0|1>, "func": <anonymized code>, "idx": <per-project seq>}
+  {"project": <subdir>, "pair_id": <base>, "side": <good|bad>,
+   "function_name": <name>, "target": <0|1>, "target_project": <0|1>,
+   "func": <anonymized code>, "idx": <per-project seq>}
 """
 import os
 import re
@@ -16,6 +18,7 @@ import random
 import string
 import clang.cindex
 from clang.cindex import Config
+from juliet_validation import project_metadata
 
 # ----- libclang initialization -----
 libclang_path = os.environ.get('LIBCLANG_PATH')
@@ -35,22 +38,6 @@ else:
             Config.set_library_file(p)
             break
 
-# Regex patterns for determining target label by function name (fallback)
-BAD_PATTERNS = [
-    r'^(CWE.*_)?bad$',
-    r'(CWE.+_*)+bad',
-    r'(CWE.+_*)badSource(_[a-z])?',
-    r'(CWE.+_*)badSink(_[a-z])?',
-]
-GOOD_PATTERNS = [
-    r'^(CWE.*_)?good$',
-    r'(CWE.*_)+good',
-    r'good(\\d+|G2B\\d*|B2G\\d*)',
-    r'(CWE.+_*)good(G2B\\d*|B2G\\d*)?Source(_[a-z])?',
-    r'(CWE.+_*)good(G2B\\d*|B2G\\d*)?Sink(_[a-z])?',
-]
-BAD_REGEX = [re.compile(p) for p in BAD_PATTERNS]
-GOOD_REGEX = [re.compile(p) for p in GOOD_PATTERNS]
 COMMENT_PATTERN = re.compile(r'//.*?$|/\*.*?\*/', re.DOTALL | re.MULTILINE)
 name_replacement_map = {}
 
@@ -81,27 +68,8 @@ def extract_functions(source_path):
     return funcs
 
 
-def determine_target_from_func_name(func_name):
-    for rx in BAD_REGEX:
-        if rx.search(func_name):
-            return 1
-    for rx in GOOD_REGEX:
-        if rx.search(func_name):
-            return 0
-    return 0
-
-
-def target_from_project_name(project_name: str):
-    name = project_name.lower()
-    if name.endswith('_bad'):
-        return 1
-    if name.endswith('_good'):
-        return 0
-    return None
-
-
 def anonymize_body(body):
-    identifiers = set(re.findall(r'\b[A-Za-z_][A-Za-z0-9_]*\b', body))
+    identifiers = sorted(set(re.findall(r'\b[A-Za-z_][A-Za-z0-9_]*\b', body)))
     for ident in identifiers:
         if 'good' in ident.lower() or 'bad' in ident.lower() or 'dummy' in ident.lower():
             if ident not in name_replacement_map:
@@ -113,10 +81,11 @@ def anonymize_body(body):
 
 
 def emit_per_function_entries(proj_path, project, out_file):
-    proj_target_hint = target_from_project_name(project)
+    metadata = project_metadata(project)
     count = 0
-    for dirpath, _, filenames in os.walk(proj_path):
-        for fname in filenames:
+    for dirpath, dirnames, filenames in os.walk(proj_path):
+        dirnames.sort()
+        for fname in sorted(filenames):
             if fname.endswith(('.c', '.cpp')):
                 path = os.path.join(dirpath, fname)
                 try:
@@ -127,11 +96,14 @@ def emit_per_function_entries(proj_path, project, out_file):
                 for name, body in funcs:
                     count += 1
                     sanitized = anonymize_body(body)
-                    target = proj_target_hint if proj_target_hint is not None else determine_target_from_func_name(name)
+                    target = metadata["target"]
                     entry = {
                         "project": project,
                         "function_name": name,
                         "target": target,
+                        "target_project": metadata["target_project"],
+                        "pair_id": metadata["pair_id"],
+                        "side": metadata["side"],
                         "func": sanitized.strip(),
                         "idx": count
                     }
@@ -140,9 +112,13 @@ def emit_per_function_entries(proj_path, project, out_file):
         print(f"Skipping {project}: no functions found in any source file.")
 
 
-def main(root_dir, output_path):
+def main(root_dir, output_path, seed=42):
+    random.seed(seed)
+    projects = [name for name in sorted(os.listdir(root_dir)) if os.path.isdir(os.path.join(root_dir, name))]
+    for project in projects:
+        project_metadata(project)
     with open(output_path, 'w') as out_file:
-        for project in sorted(os.listdir(root_dir)):
+        for project in projects:
             proj_path = os.path.join(root_dir, project)
             if not os.path.isdir(proj_path):
                 continue
@@ -154,17 +130,20 @@ def main(root_dir, output_path):
             slice_file = os.path.join(snippets_dir, 'sink_function_slice.c') if os.path.isdir(snippets_dir) else None
 
             if slice_file and os.path.isfile(slice_file):
-                # Case 1: Use provided slice (single entry). Target forced by project suffix if present.
+                # Case 1: Use the provided slice with explicit project truth.
                 with open(slice_file, 'r', encoding='utf-8', errors='ignore') as f:
                     func_text = f.read()
                 func_name = project
-                proj_target_hint = target_from_project_name(project)
-                target = proj_target_hint if proj_target_hint is not None else determine_target_from_func_name(func_name)
+                metadata = project_metadata(project)
+                target = metadata["target"]
                 sanitized = anonymize_body(func_text)
                 entry = {
                     "project": project,
                     "function_name": func_name,
                     "target": target,
+                    "target_project": metadata["target_project"],
+                    "pair_id": metadata["pair_id"],
+                    "side": metadata["side"],
                     "func": sanitized.strip(),
                     "idx": 1
                 }
@@ -181,5 +160,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Generate JSONL with sink slices (if present) or per-function entries.")
     parser.add_argument('root_dir', help="Directory with project subdirectories")
     parser.add_argument('-o', '--output', default='master.jsonl', help="Output JSONL path")
+    parser.add_argument("--seed", type=int, default=42, help="Seed for deterministic identifier anonymization.")
     args = parser.parse_args()
-    main(args.root_dir, args.output)
+    main(args.root_dir, args.output, args.seed)

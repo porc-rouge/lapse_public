@@ -1,0 +1,13 @@
+# Tested dependency versions for Python 3.12.
+# Optional: pip install -r requirements.txt -c constraints-tested.txt
+# Choose the PyTorch CPU/CUDA wheel appropriate to your platform.
+numpy==2.3.5
+pandas==2.3.3
+scipy==1.16.3
+scikit-learn==1.7.2
+joblib==1.5.2
+xgboost==3.1.2
+torch==2.6.0
+transformers==4.57.3
+accelerate==1.12.0
+tokenizers==0.22.1

@@ -7,7 +7,9 @@ def find_largest_file(snippets_dir):
     """Return the filename (not path) with the most lines in snippets_dir, or None."""
     max_lines = -1
     max_file = None
-    for fname in os.listdir(snippets_dir):
+    for fname in sorted(os.listdir(snippets_dir)):
+        if fname == "sink_function_slice.c":
+            continue
         fpath = os.path.join(snippets_dir, fname)
         if os.path.isfile(fpath):
             try:
@@ -30,7 +32,8 @@ def process_dir(dir_path):
     if not os.path.isdir(snippets_dir):
         return
 
-    largest = find_largest_file(snippets_dir)
+    combined = os.path.join(snippets_dir, "combined_snippet.c")
+    largest = "combined_snippet.c" if os.path.isfile(combined) else find_largest_file(snippets_dir)
     if not largest:
         return
 
@@ -46,7 +49,10 @@ def process_dir(dir_path):
 
 def main():
     p = argparse.ArgumentParser(
-        description="Wrap the largest snippet in each snippets/ dir inside a dummy function."
+        description=(
+            "Wrap combined_snippet.c in each snippets/ dir inside a dummy function; "
+            "if absent, use the snippet with the most lines."
+        )
     )
     p.add_argument(
         "root", nargs="?", default=".",

@@ -1,0 +1,37 @@
+{
+  "1.00": {
+    "filtered_test": {
+      "f1": 1.0,
+      "fn": 0,
+      "fp": 0,
+      "fpr": 0.0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "tn": 456,
+      "tp": 366
+    },
+    "fpr_cap": 1.0,
+    "test": {
+      "f1": 1.0,
+      "fn": 0,
+      "fp": 0,
+      "fpr": 0.0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "tn": 465,
+      "tp": 465
+    },
+    "threshold": 0.8492462311557789,
+    "threshold_feasible_on_val": true,
+    "validation": {
+      "f1": 1.0,
+      "fn": 0,
+      "fp": 0,
+      "fpr": 0.0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "tn": 467,
+      "tp": 467
+    }
+  }
+}

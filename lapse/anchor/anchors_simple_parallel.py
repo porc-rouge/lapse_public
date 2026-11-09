@@ -23,16 +23,19 @@ import openai as openai_mod  # for version + exceptions
 from openai import OpenAI
 from tqdm import tqdm
 
-# ----------------- config -----------------
-CFG       = json.loads(Path("config.json").read_text())
-CODE_ROOT = Path(CFG["code_root"]).resolve()
-OUTDIR    = Path(CFG["out_dir"]).resolve(); OUTDIR.mkdir(parents=True, exist_ok=True)
+# Optional local defaults. CLI flags take precedence, so config.json is no
+# longer required merely to import the module or inspect --help.
+CONFIG_PATH = Path(os.environ.get("LAPSE_CONFIG", "config.json"))
+CFG = json.loads(CONFIG_PATH.read_text()) if CONFIG_PATH.is_file() else {}
+CODE_ROOT = Path(CFG.get("code_root", ".")).resolve()
+OUTDIR = Path(CFG.get("out_dir", "runs/anchors")).resolve()
 
-DEFAULT_MODEL          = "gpt-5-mini"
-MAX_FILES_PER_PROJECT  = 5
-MAX_COMPLETION_TOKENS  = 624     # plenty for [ints] + a short reason
-WINDOW_RADIUS          = 2
-MAX_WINDOWS_PER_FILE   = 8
+
+DEFAULT_MODEL          = "gpt-5-mini-2025-08-07"
+MAX_FILES_PER_PROJECT  = 0
+MAX_COMPLETION_TOKENS  = 2000     # more headroom for longer responses
+WINDOW_RADIUS          = 6
+MAX_WINDOWS_PER_FILE   = 24
 MAX_FILE_HEAD_LINES    = 200
 FILE_EXTS              = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"}
 
@@ -40,12 +43,18 @@ FILE_EXTS              = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"}
 DEFAULT_RPS            = 3       # max requests per second
 DEFAULT_TPM            = 40_000  # tokens per minute budget (prompt + completion est)
 
-# Model context (rough clamp; adjust if you know exact)
+# Approximate model context limit for token clamping
 MODEL_CONTEXT_TOKENS   = 128_000
 CLAMP_MARGIN_TOKENS    = 64
 
 # ----------------- OpenAI client -----------------
-client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
+client = None
+
+def get_client() -> OpenAI:
+    global client
+    if client is None:
+        client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
+    return client
 
 # ----------------- logging -----------------
 log = logging.getLogger("anchors-par")
@@ -280,6 +289,10 @@ API_RX = re.compile(r"""(?x)\b(
     popen|_wpopen|
     fread|fwrite|read|write|free
 )\s*\(""")
+ALLOC_RX  = re.compile(r"(?x)\b\w*(?:alloc|malloc|realloc|calloc|free)\w*\s*\(", re.IGNORECASE)
+MEM_RX    = re.compile(r"(?x)\b\w*mem(?:cpy|move|set|cmp|chr|pcpy|ccpy)\w*\s*\(", re.IGNORECASE)
+STR_RX    = re.compile(r"(?x)\b\w*str(?:cpy|ncpy|cat|ncat|lcpy|lcat|n?len|dup|ndup|n?cmp|chr|rchr|str|equal)\w*\s*\(", re.IGNORECASE)
+IO_RX     = re.compile(r"(?x)\b(?:read|write|fread|fwrite|recv|send|getline|getdelim|fgets|fgetc)[A-Za-z0-9_]*\s*\(", re.IGNORECASE)
 DIVMOD_RX  = re.compile(r"(?x)(?:^|[^\w_])[A-Za-z_]\w*\s*(/|%)\s*[A-Za-z_]\w*")
 CAST_TRUNC = re.compile(r"(?x)\([^)]*\)\s*(?:char|short)\s*\)")
 FMT_RISK   = re.compile(r"(?x)\bprintf\s*\(\s*[A-Za-z_]\w*\s*\)")
@@ -288,7 +301,8 @@ def extract_hot_windows(text: str) -> List[Tuple[int,int]]:
     lines = text.splitlines()
     hits: List[int] = []
     for i, L in enumerate(lines):
-        if API_RX.search(L) or DIVMOD_RX.search(L) or CAST_TRUNC.search(L) or FMT_RISK.search(L):
+        if (API_RX.search(L) or ALLOC_RX.search(L) or MEM_RX.search(L) or STR_RX.search(L)
+            or IO_RX.search(L) or DIVMOD_RX.search(L) or CAST_TRUNC.search(L) or FMT_RISK.search(L)):
             hits.append(i)
     if not hits:
         return []
@@ -369,7 +383,7 @@ def responses_complete_compat(model: str, system: str, user: str, desired_max: i
 
     # Attempt A1: messages + max_output_tokens
     try:
-        return client.responses.create(
+        return get_client().responses.create(
             model=model,
             input=input_msgs,
             max_output_tokens=desired_max,
@@ -381,7 +395,7 @@ def responses_complete_compat(model: str, system: str, user: str, desired_max: i
 
     # Attempt A2: string + max_output_tokens
     try:
-        return client.responses.create(
+        return get_client().responses.create(
             model=model,
             input=input_str,
             max_output_tokens=desired_max,
@@ -393,7 +407,7 @@ def responses_complete_compat(model: str, system: str, user: str, desired_max: i
 
     # Attempt B1: messages + max_completion_tokens
     try:
-        return client.responses.create(
+        return get_client().responses.create(
             model=model,
             input=input_msgs,
             max_completion_tokens=desired_max,
@@ -405,7 +419,7 @@ def responses_complete_compat(model: str, system: str, user: str, desired_max: i
 
     # Attempt B2: string + max_completion_tokens
     try:
-        return client.responses.create(
+        return get_client().responses.create(
             model=model,
             input=input_str,
             max_completion_tokens=desired_max,
@@ -417,7 +431,7 @@ def responses_complete_compat(model: str, system: str, user: str, desired_max: i
 
     # Attempt C1: messages, no limit param
     try:
-        return client.responses.create(
+        return get_client().responses.create(
             model=model,
             input=input_msgs,
         )
@@ -427,7 +441,7 @@ def responses_complete_compat(model: str, system: str, user: str, desired_max: i
         raise
 
     # Attempt C2: string, no limit param (last resort)
-    return client.responses.create(
+    return get_client().responses.create(
         model=model,
         input=input_str,
     )
@@ -448,7 +462,7 @@ def chat_complete_compat(model: str, messages: list, desired_max: int, temperatu
 
     # First attempt: max_completion_tokens
     try:
-        return client.chat.completions.create(
+        return get_client().chat.completions.create(
             **base_kwargs,
             max_completion_tokens=desired_max,
         )
@@ -457,7 +471,7 @@ def chat_complete_compat(model: str, messages: list, desired_max: int, temperatu
         body = getattr(e, "response", None)
         text = getattr(body, "text", "") if body else ""
         if "max_completion_tokens" in text and "unsupported" in text.lower():
-            return client.chat.completions.create(
+            return get_client().chat.completions.create(
                 **base_kwargs,
                 max_tokens=desired_max,
             )
@@ -465,14 +479,14 @@ def chat_complete_compat(model: str, messages: list, desired_max: int, temperatu
         if "temperature" in text and "unsupported" in text.lower():
             # Drop temperature and retry same param again (max_completion_tokens path)
             try:
-                return client.chat.completions.create(
+                return get_client().chat.completions.create(
                     model=model,
                     messages=messages,
                     max_completion_tokens=desired_max,
                 )
             except Exception:
                 # Then try max_tokens as final fallback
-                return client.chat.completions.create(
+                return get_client().chat.completions.create(
                     model=model,
                     messages=messages,
                     max_tokens=desired_max,
@@ -583,13 +597,13 @@ def ask_top_lines(model: str, file_text_block: str, hint: str, debug_base: Path,
 
 
 # ----------------- precompute prompt blocks (parallel) -----------------
-def build_prompt_block(fp: Path) -> tuple[Path, str, int]:
+def build_prompt_block(fp: Path, max_head_lines: int = MAX_FILE_HEAD_LINES) -> tuple[Path, str, int]:
     """Return (path, block, prompt_tokens_est_for_block)."""
     raw = fp.read_text(errors="ignore")
     masked = mask_comments_c(raw)
     lines  = masked.splitlines()
     windows = extract_hot_windows(masked)
-    block = render_windows(lines, windows) if windows else line_numbered_head(masked, MAX_FILE_HEAD_LINES)
+    block = render_windows(lines, windows) if windows else line_numbered_head(masked, max_head_lines)
     ptoks = len(encode(block))
     return fp, block, ptoks
 
@@ -607,15 +621,31 @@ def smoke_test(model: str):
         log_http_error("Smoke test failed", e)
         raise
 
+def sanitize_anchor_lines(values, line_count: int) -> list[int]:
+    """Keep at most three valid, distinct anchors in the model's priority order."""
+    if not isinstance(values, list):
+        return []
+    selected = []
+    for value in values:
+        if type(value) is int and 1 <= value <= line_count and value not in selected:
+            selected.append(value)
+            if len(selected) == 3:
+                break
+    return sorted(selected)
+
 # ----------------- main -----------------
 def main():
+    global CODE_ROOT, OUTDIR
     import argparse
     ap = argparse.ArgumentParser(description="Parallel LLM anchors w/ rate limiting + masking + skip snippets (chat compat)")
     ap.add_argument("--projects-file", required=True)
-    ap.add_argument("--out-jsonl", default=str(OUTDIR / "llm_anchors_parallel.jsonl"))
-    ap.add_argument("--out-targets", default=str(OUTDIR / "llm_anchor_targets_parallel.txt"))
+    ap.add_argument("--code-root", type=Path, default=CODE_ROOT)
+    ap.add_argument("--out-dir", type=Path, default=OUTDIR)
+    ap.add_argument("--out-jsonl", type=Path)
+    ap.add_argument("--out-targets", type=Path)
     ap.add_argument("--model", default=DEFAULT_MODEL)
-    ap.add_argument("--max-files", type=int, default=MAX_FILES_PER_PROJECT)
+    ap.add_argument("--max-files", type=int, default=MAX_FILES_PER_PROJECT, help="Maximum source files per project; 0 (default) includes all files.")
+    ap.add_argument("--max-head-lines", type=int, default=MAX_FILE_HEAD_LINES, help="Fallback context when no hot window exists (paper: 200 lines).")
     ap.add_argument("--include-headers", action="store_true")
     ap.add_argument("--workers", type=int, default=os.cpu_count() or 8, help="threads for preprocessing")
     ap.add_argument("--concurrency", type=int, default=8, help="parallel LLM calls (also bounded by RPS)")
@@ -623,9 +653,21 @@ def main():
     ap.add_argument("--tpm", type=int, default=DEFAULT_TPM, help="tokens per minute cap (prompt+completion est)")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--trace", action="store_true")
-    ap.add_argument("--debug-dir", default=str(OUTDIR))
+    ap.add_argument("--debug-dir", type=Path)
     ap.add_argument("--smoke-test", action="store_true", help="Quickly validate model/endpoint")
     args = ap.parse_args()
+    if args.max_files < 0 or args.max_head_lines < 1:
+        ap.error("--max-files must be nonnegative and --max-head-lines positive")
+
+    CODE_ROOT = args.code_root.expanduser().resolve()
+    OUTDIR = args.out_dir.expanduser().resolve()
+    OUTDIR.mkdir(parents=True, exist_ok=True)
+    args.out_jsonl = (args.out_jsonl or OUTDIR / "llm_anchors_parallel.jsonl").resolve()
+    args.out_targets = (args.out_targets or OUTDIR / "llm_anchor_targets_parallel.txt").resolve()
+    args.out_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    args.out_targets.parent.mkdir(parents=True, exist_ok=True)
+    debug_base = (args.debug_dir or OUTDIR).expanduser().resolve()
+    debug_base.mkdir(parents=True, exist_ok=True)
 
     setup_logging(args.verbose, args.trace)
     log.info(f"OpenAI SDK: {getattr(openai_mod, '__version__', 'unknown')}")
@@ -637,7 +679,6 @@ def main():
         return
 
     exts = set(FILE_EXTS) if args.include_headers else {".c", ".cc", ".cpp", ".cxx"}
-    debug_base = Path(args.debug_dir)
 
     names = list_projects_from_file(Path(args.projects_file))
 
@@ -648,8 +689,8 @@ def main():
         if not proj:
             log.warning(f"Project not found: {name}")
             continue
-        fs = [p for p in proj.rglob("*") if p.suffix.lower() in exts and not is_in_snippets(p)]
-        if args.max_files >= 0:
+        fs = sorted(p for p in proj.rglob("*") if p.is_file() and p.suffix.lower() in exts and not is_in_snippets(p))
+        if args.max_files > 0:
             fs = fs[:args.max_files]
         files.extend(fs)
 
@@ -660,7 +701,7 @@ def main():
     # 1) Precompute prompt blocks in parallel
     prompts: List[tuple[Path, str, int]] = []
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futs = {pool.submit(build_prompt_block, fp): fp for fp in files}
+        futs = {pool.submit(build_prompt_block, fp, args.max_head_lines): fp for fp in files}
         for fut in tqdm(as_completed(futs), total=len(futs), desc="precompute"):
             try:
                 prompts.append(fut.result())
@@ -698,7 +739,7 @@ def main():
             ln_count = (fp.read_text(errors="ignore").count("\n") + 1)
         except Exception:
             ln_count = 1_000_000
-        tops = sorted({int(x) for x in raw_tops if isinstance(x, int) and 1 <= int(x) <= ln_count})
+        tops = sanitize_anchor_lines(raw_tops, ln_count)
         rec = {"project": infer_project(fp), "file": str(fp), "top_lines": tops, "reason": obj.get("reason", "")}
         with write_lock:
             out_jsonl_f.write(json.dumps(rec) + "\n")

@@ -1,426 +1,142 @@
 #!/usr/bin/env python3
+"""Train new classical LAPSE baselines with frozen splits and explicit project truth.
+
+NPZ format: X, y (local supervision), project_y (canonical truth), ids,
+projects, pair_ids, split. All arrays must be numeric or Unicode, never pickled.
+The decision threshold defaults to 0.5; --calibrate-threshold selects it on
+validation data. Test data is only evaluated. Each model saves its fitted
+estimator, continuous scores, metrics and exact run configuration.
 """
-Train classifiers on embedding .npz files (single-family or fused).
-
-Expected .npz fields:
-  - 'X'   : embeddings [N, D]           (required; use --use-xn to pick Xn instead)
-  - 'Xn'  : normalized embeddings [N,D] (optional)
-  - 'y'   : labels [N] (various encodings; will be normalized to "Good"/"Bad")
-  - 'ids' : IDs [N], e.g. "CWE121_..._good#0"
-  - 'split' : [N] with e.g. "train"/"val"/"test" (optional; if missing we create splits)
-
-Supports:
-  - Logistic Regression (L2)
-  - Linear SVM
-  - k-Nearest Neighbors
-  - XGBoost
-  - ResNet-style MLP (PyTorch)
-  - Slice-level metrics
-  - Project-level metrics (any-slice-bad ⇒ project-bad) if --project-level flag is used.
-  - Optional CSV dump of test predictions (slice- and project-level).
-
-Usage examples:
-
-  # Fused embeddings
-  python train_classifiers_from_npz.py \
-      --npz npzs/combo_slices_embeddings_by_project.npz \
-      --models logreg knn xgb resnet \
-      --use-xn \
-      --project-level \
-      --pred-csv preds_combo_slices.csv
-
-  # Single-family: CodeBERT
-  python train_classifiers_from_npz.py \
-      --npz npzs/codebert_slices_embeds_juliet_all_ft.npz \
-      --models logreg knn xgb \
-      --use-xn \
-      --project-level \
-      --pred-csv preds_codebert_slices.csv
-"""
-
 import argparse
-from pathlib import Path
-from collections import defaultdict
-import os
 import csv
+import hashlib
+import json
+from pathlib import Path
+import random
+import sys
 
+import joblib
 import numpy as np
-
 from sklearn.linear_model import LogisticRegression
-from sklearn.svm import LinearSVC
 from sklearn.neighbors import KNeighborsClassifier
-from sklearn.metrics import (
-    accuracy_score,
-    f1_score,
-    matthews_corrcoef,
-    classification_report,
-    confusion_matrix,
-)
-from sklearn.model_selection import train_test_split
-
+from sklearn.metrics import accuracy_score, f1_score, matthews_corrcoef, confusion_matrix
+import torch
+import torch.nn as nn
+from torch.utils.data import TensorDataset, DataLoader
+from tqdm.auto import tqdm
 try:
     import xgboost as xgb
     HAVE_XGB = True
 except ImportError:
     HAVE_XGB = False
-
-try:
-    import torch
-    import torch.nn as nn
-    from torch.utils.data import TensorDataset, DataLoader
-    HAVE_TORCH = True
-except ImportError:
-    HAVE_TORCH = False
+HAVE_TORCH = True
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from lapse.embed.npz_validation import load_embeddings
 
 
-from sklearn.metrics import f1_score, matthews_corrcoef
+def xgb_predict_with_best_iter(model, matrix):
+    best = getattr(model, "best_iteration", None)
+    return model.predict(matrix, iteration_range=(0, best + 1)) if best is not None else model.predict(matrix)
 
 
-def xgb_predict_with_best_iter(bst, dmatrix):
-    """
-    Version-safe prediction that uses the best iteration/ntree_limit if available,
-    otherwise falls back to plain predict().
-    """
-    # Newer xgboost often has best_ntree_limit when early stopping is used
-    if hasattr(bst, "best_ntree_limit") and bst.best_ntree_limit is not None:
-        return bst.predict(dmatrix, ntree_limit=bst.best_ntree_limit)
-
-    # Some versions only expose best_iteration
-    if hasattr(bst, "best_iteration") and bst.best_iteration is not None:
-        # iteration_range is supported on newer versions; if not, this will
-        # just ignore the argument and act like a normal predict.
-        try:
-            return bst.predict(dmatrix, iteration_range=(0, bst.best_iteration + 1))
-        except TypeError:
-            # older xgboost: fall back to default predict
-            return bst.predict(dmatrix)
-
-    # No early stopping info or very old xgboost – just use full model
-    return bst.predict(dmatrix)
+def metrics(y, predictions):
+    tn, fp, fn, tp = map(int, confusion_matrix(y, predictions, labels=[0, 1]).ravel())
+    return {"n": int(len(y)), "accuracy": float(accuracy_score(y, predictions)),
+            "f1_bad": float(f1_score(y, predictions, zero_division=0)),
+            "mcc": float(matthews_corrcoef(y, predictions)),
+            "fpr": fp / (fp + tn) if fp + tn else 0.0,
+            "precision_bad": tp / (tp + fp) if tp + fp else 0.0,
+            "recall_bad": tp / (tp + fn) if tp + fn else 0.0,
+            "balanced_accuracy": .5 * ((tp / (tp + fn) if tp + fn else 0.0) + (tn / (tn + fp) if tn + fp else 0.0)),
+            "tn": tn, "fp": fp, "fn": fn, "tp": tp}
 
 
+def aggregate_project_scores(projects, project_y, scores):
+    grouped = {}
+    for project, truth, score in zip(projects, project_y, scores):
+        if project in grouped:
+            old_truth, old_score = grouped[project]
+            if old_truth != int(truth):
+                raise ValueError(f"Inconsistent project truth for {project}")
+            grouped[project] = (old_truth, max(old_score, float(score)))
+        else:
+            grouped[project] = (int(truth), float(score))
+    names = np.asarray(sorted(grouped), dtype=str)
+    return names, np.asarray([grouped[p][0] for p in names]), np.asarray([grouped[p][1] for p in names])
 
-def find_best_threshold(y_true_int, scores, metric="f1", num_steps=200):
-    """
-    Find a threshold on a continuous score (logit or probability) that maximizes
-    F1 or MCC on a validation set.
 
-    scores: higher = more likely 'Bad' (label 1)
-    """
+def find_best_threshold(y_true, scores, *, metric="f1", num_steps=200, fpr_max=None):
+    if num_steps < 2:
+        raise ValueError("threshold-steps must be at least 2")
+    if fpr_max is not None and not 0 <= fpr_max <= 1:
+        raise ValueError("threshold-fpr-max must lie in [0, 1]")
+    if set(np.asarray(y_true).tolist()) != {0, 1}:
+        raise ValueError("Threshold selection needs both classes in validation")
     scores = np.asarray(scores, dtype=float)
-    y_true_int = np.asarray(y_true_int, dtype=int)
-
-    best_thr = 0.5
-    best_val = -1.0
-
-    lo, hi = scores.min(), scores.max()
-    # if scores are probabilities, clamp to [0,1]
-    if 0.0 <= lo and hi <= 1.0:
-        lo, hi = 0.0, 1.0
-
-    for thr in np.linspace(lo, hi, num_steps):
-        y_pred_int = (scores >= thr).astype(int)
-        if metric == "f1":
-            val = f1_score(y_true_int, y_pred_int, pos_label=1)
-        elif metric == "mcc":
-            val = matthews_corrcoef(y_true_int, y_pred_int)
-        else:
-            raise ValueError(f"Unknown metric '{metric}' for threshold search")
-
-        if val > best_val:
-            best_val = val
-            best_thr = thr
-
-    return best_thr, best_val
+    if not np.isfinite(scores).all() or (scores < 0).any() or (scores > 1).any():
+        raise ValueError("Scores must be finite probabilities")
+    thresholds = np.unique(np.r_[np.linspace(0, 1, num_steps), scores, np.nextafter(1., np.inf)])
+    best = None
+    for threshold in thresholds:
+        result = metrics(y_true, (scores >= threshold).astype(int))
+        if fpr_max is not None and result["fpr"] > fpr_max:
+            continue
+        value = result["f1_bad" if metric == "f1" else "mcc"]
+        key = (value, -result["fpr"], -float(threshold))
+        if best is None or key > best[0]:
+            best = (key, float(threshold), result)
+    if best is None:
+        raise ValueError("No feasible validation threshold")
+    return best[1], best[2]
 
 
+def write_scores(path, ids, projects, truth, scores, threshold):
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["id", "project", "y_true", "score", "y_pred"])
+        for row_id, project, label, score in zip(ids, projects, truth, scores):
+            writer.writerow([row_id, project, int(label), float(score), int(score >= threshold)])
 
 
-# ----------------- label handling -----------------
-
-
-def normalize_label(raw):
-    """
-    Normalize various label encodings to canonical strings "Good" / "Bad".
-
-    Handles:
-      - Strings: "Good"/"Bad", "vuln"/"non-vuln", "safe", "bad", etc.
-      - Integers / floats: 0 -> Good, 1 -> Bad (typical convention).
-    """
-    # unwrap numpy scalars
-    if isinstance(raw, np.generic):
-        raw = raw.item()
-
-    # numeric case
-    if isinstance(raw, (int, np.integer)):
-        return "Bad" if raw == 1 else "Good"
-    if isinstance(raw, (float, np.floating)):
-        # treat >0.5 as Bad, else Good
-        return "Bad" if raw > 0.5 else "Good"
-
-    # string-like
-    s = str(raw).strip()
-    if s == "":
-        raise ValueError(f"Empty label encountered: {raw!r}")
-    sl = s.lower()
-
-    bad_tokens = {"bad", "vuln", "vulnerable", "pos", "bug", "unsafe", "1", "true"}
-    good_tokens = {"good", "non-vuln", "nonvuln", "safe", "clean", "neg", "0", "false"}
-
-    if sl in bad_tokens:
-        return "Bad"
-    if sl in good_tokens:
-        return "Good"
-
-    # If it's already exactly "Good"/"Bad", keep as is
-    if s in {"Good", "Bad"}:
-        return s
-
-    raise ValueError(f"Unknown label value '{raw}' (normalized '{sl}')")
-
-
-def labels_to_int(y_str):
-    """
-    Map "Good"/"Bad" to integers 0/1 for classifiers.
-    """
-    arr = []
-    for v in y_str:
-        if isinstance(v, np.generic):
-            v = v.item()
-        s = str(v)
-        if s == "Good":
-            arr.append(0)
-        elif s == "Bad":
-            arr.append(1)
-        else:
-            raise ValueError(f"Unexpected canonical label: {s!r}")
-    return np.array(arr, dtype=np.int64)
-
-
-# ----------------- splitting -----------------
-
-def make_splits_from_array(split_arr, y_str):
-    """
-    Use provided split array ('train','val','test', etc.).
-
-    Ensures we get train, val, test indices.
-    """
-    split_arr = np.array(split_arr).astype(str)
-    mask_train = split_arr == "train"
-    mask_val   = split_arr == "val"
-    mask_test  = split_arr == "test"
-
-    if not (mask_train.any() and mask_val.any() and mask_test.any()):
-        print("[!] Provided split array does not contain all of 'train','val','test'.")
-        print("    Falling back to random stratified split.")
-        return None
-
-    idx_train = np.where(mask_train)[0]
-    idx_val   = np.where(mask_val)[0]
-    idx_test  = np.where(mask_test)[0]
-
-    return idx_train, idx_val, idx_test
-
-
-def make_random_splits(y_str, seed=42):
-    """
-    Create stratified train/val/test splits if no split array is provided.
-
-    Approx fractions: 70% train, 15% val, 15% test.
-    """
-    idx_all = np.arange(len(y_str))
-    y_int = labels_to_int(y_str)
-
-    idx_train, idx_tmp, _, y_tmp = train_test_split(
-        idx_all, y_int, test_size=0.30, random_state=seed, stratify=y_int
-    )
-    idx_val, idx_test, _, _ = train_test_split(
-        idx_tmp, y_tmp, test_size=0.50, random_state=seed, stratify=y_tmp
-    )
-
-    return idx_train, idx_val, idx_test
-
-
-# ----------------- project-level aggregation -----------------
-
-def project_ids(ids):
-    """
-    Extract project name from ids like 'project#idx' by stripping the '#...'.
-    """
-    projs = []
-    for id_ in ids:
-        if isinstance(id_, np.generic):
-            id_ = id_.item()
-        s = str(id_)
-        base = s.split("#", 1)[0]
-        projs.append(base)
-    return np.array(projs, dtype=object)
-
-
-def aggregate_project_level(ids, y_true_str, y_pred_str):
-    """
-    Any-slice-bad ⇒ project-bad aggregation.
-
-    For each project:
-      - y_true_proj: must be consistent across slices; if not, we raise.
-      - y_pred_proj: "Bad" if any slice predicted "Bad", else "Good".
-    """
-    projs = project_ids(ids)
-    proj_to_true = {}
-    proj_to_pred_slices = defaultdict(list)
-
-    for proj, yt, yp in zip(projs, y_true_str, y_pred_str):
-        # true label consistency
-        if proj in proj_to_true:
-            if proj_to_true[proj] != yt:
-                raise ValueError(
-                    f"True label inconsistency for project '{proj}': "
-                    f"{proj_to_true[proj]} vs {yt}"
-                )
-        else:
-            proj_to_true[proj] = yt
-        proj_to_pred_slices[proj].append(yp)
-
-    proj_ids = sorted(proj_to_true.keys())
-
-    y_true_proj = []
-    y_pred_proj = []
-
-    for proj in proj_ids:
-        y_true_proj.append(proj_to_true[proj])
-        preds = proj_to_pred_slices[proj]
-        # any-slice-bad ⇒ project-bad
-        if any(p == "Bad" for p in preds):
-            y_pred_proj.append("Bad")
-        else:
-            y_pred_proj.append("Good")
-
-    return np.array(proj_ids, dtype=object), np.array(y_true_proj, dtype=object), np.array(y_pred_proj, dtype=object)
-
-
-# ----------------- CSV prediction logging -----------------
-
-def save_predictions(csv_path, model_name, level, ids, y_true_str, y_pred_str):
-    """
-    Append per-sample predictions to a CSV in long format.
-
-    Columns:
-      model, level, id, project, y_true, y_pred, correct
-    """
-    if csv_path is None:
-        return
-
-    csv_path = str(csv_path)
-    file_exists = os.path.exists(csv_path)
-
-    # project names derived from ids (handles both slice- and project-level ids)
-    projs = project_ids(ids)
-
-    with open(csv_path, "a", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        if not file_exists:
-            writer.writerow(["model", "level", "id", "project", "y_true", "y_pred", "correct"])
-        for id_, proj, yt, yp in zip(ids, projs, y_true_str, y_pred_str):
-            if isinstance(id_, np.generic):
-                id_ = id_.item()
-            if isinstance(proj, np.generic):
-                proj = proj.item()
-            if isinstance(yt, np.generic):
-                yt = yt.item()
-            if isinstance(yp, np.generic):
-                yp = yp.item()
-            correct = 1 if yt == yp else 0
-            writer.writerow([model_name, level, str(id_), str(proj), str(yt), str(yp), correct])
-
-
-# ----------------- metrics helpers -----------------
-
-def print_metrics(name, y_true_str, y_pred_str):
-    """
-    Print accuracy, F1, MCC, confusion matrix, and additional stats
-    (FP/FN rates, TPR/TNR, precision, balanced accuracy) for "Good"/"Bad".
-    """
-    y_true_int = labels_to_int(y_true_str)
-    y_pred_int = labels_to_int(y_pred_str)
-
-    acc = accuracy_score(y_true_int, y_pred_int)
-    f1  = f1_score(y_true_int, y_pred_int, pos_label=1)
-    mcc = matthews_corrcoef(y_true_int, y_pred_int)
-    cm  = confusion_matrix(y_true_int, y_pred_int, labels=[0, 1])
-
-    # cm = [[TN, FP],
-    #       [FN, TP]]
-    if cm.shape == (2, 2):
-        TN, FP, FN, TP = cm.ravel()
-    else:
-        TN = FP = FN = TP = 0
-
-    def safe_div(num, den):
-        return num / den if den != 0 else 0.0
-
-    TPR = safe_div(TP, TP + FN)  # recall / sensitivity / hit rate
-    TNR = safe_div(TN, TN + FP)  # specificity / true negative rate
-    FPR = safe_div(FP, FP + TN)  # false positive rate
-    FNR = safe_div(FN, FN + TP)  # false negative rate
-    precision_pos = safe_div(TP, TP + FP)  # precision for Bad
-    balanced_acc = 0.5 * (TPR + TNR)
-
-    print(f"\n=== {name} ===")
-    print(f"Accuracy           : {acc:.4f}")
-    print(f"F1 (Bad)           : {f1:.4f}")
-    print(f"MCC                : {mcc:.4f}")
-    print(f"Precision (Bad)    : {precision_pos:.4f}")
-    print(f"Recall/TPR (Bad)   : {TPR:.4f}")
-    print(f"TNR/Specificity    : {TNR:.4f}")
-    print(f"FPR                : {FPR:.4f}")
-    print(f"FNR                : {FNR:.4f}")
-    print(f"Balanced Accuracy  : {balanced_acc:.4f}")
-    print("Confusion matrix [ [TN, FP], [FN, TP] ]:")
-    print(cm)
-    print("Classification report:")
-    print(classification_report(y_true_int, y_pred_int, target_names=["Good", "Bad"]))
-
-
-# ----------------- classical classifiers -----------------
-
-def train_logreg(X_train, y_train_int):
+def train_logreg(X_train, y_train_int, max_iter=10000, C=1.0, class_weight="balanced"):
     clf = LogisticRegression(
         penalty="l2",
         solver="lbfgs",
-        class_weight="balanced",
-        max_iter=10000,
-        n_jobs=-1,
+        class_weight=class_weight,
+        C=C,
+        max_iter=max_iter,
     )
     clf.fit(X_train, y_train_int)
     return clf
 
 
-def train_linear_svm(X_train, y_train_int):
-    # NOTE: no probability estimates
-    clf = LinearSVC(
-        class_weight="balanced",
-        max_iter=10000,
-    )
-    clf.fit(X_train, y_train_int)
-    return clf
-
-
-def train_knn(X_train, y_train_int, n_neighbors=5):
+def train_knn(X_train, y_train_int, n_neighbors=5, weights="distance", metric="euclidean"):
     """
     Distance-weighted kNN (Euclidean).
     On high-d embeddings, kNN is a pure geometry baseline.
     """
     clf = KNeighborsClassifier(
         n_neighbors=n_neighbors,
-        weights="distance",
-        metric="euclidean",
+        weights=weights,
+        metric=metric,
         n_jobs=-1,
     )
     clf.fit(X_train, y_train_int)
     return clf
 
 
-def train_xgb(X_train, y_train_int, X_val=None, y_val_int=None):
+def train_xgb(
+    X_train,
+    y_train_int,
+    X_val=None,
+    y_val_int=None,
+    num_boost_round=1000,
+    early_stopping_rounds=50,
+    seed=42,
+    parameter_overrides=None,
+):
     if not HAVE_XGB:
         raise RuntimeError("xgboost is not installed; please `pip install xgboost`.")
 
@@ -440,7 +156,10 @@ def train_xgb(X_train, y_train_int, X_val=None, y_val_int=None):
         "lambda": 1.0,
         "scale_pos_weight": scale_pos_weight,
         "tree_method": "hist",
+        "seed": seed,
+        "nthread": 1,
     }
+    params.update(parameter_overrides or {})
 
     dtrain = xgb.DMatrix(X_train, label=y_train_int)
     evals = [(dtrain, "train")]
@@ -452,9 +171,9 @@ def train_xgb(X_train, y_train_int, X_val=None, y_val_int=None):
     bst = xgb.train(
         params,
         dtrain,
-        num_boost_round=1000,
+        num_boost_round=num_boost_round,
         evals=evals,
-        early_stopping_rounds=50 if len(evals) > 1 else None,
+        early_stopping_rounds=early_stopping_rounds if len(evals) > 1 else None,
         verbose_eval=50,
     )
     return bst
@@ -505,7 +224,7 @@ class ResNetMLP(nn.Module):
 
 def train_resnet_mlp(
     X_train, y_train_int, X_val, y_val_int,
-    epochs=20, batch_size=256, hidden_dim=512, num_blocks=2, lr=1e-3, weight_decay=1e-4
+    epochs=20, batch_size=256, hidden_dim=512, num_blocks=2, lr=1e-3, weight_decay=1e-4, device_name=None
 ):
     """
     Train a small residual MLP on top of embeddings.
@@ -513,7 +232,7 @@ def train_resnet_mlp(
     if not HAVE_TORCH:
         raise RuntimeError("PyTorch is not installed; cannot train resnet model.")
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(device_name or ("cuda" if torch.cuda.is_available() else "cpu"))
 
     X_train_t = torch.from_numpy(X_train.astype(np.float32))
     y_train_t = torch.from_numpy(y_train_int.astype(np.float32))
@@ -539,7 +258,7 @@ def train_resnet_mlp(
     best_val_loss = float("inf")
     best_state = None
 
-    for epoch in range(1, epochs + 1):
+    for epoch in tqdm(range(1, epochs + 1), desc="ResNet epochs", leave=False):
         model.train()
         train_loss = 0.0
         for xb, yb in train_loader:
@@ -570,7 +289,7 @@ def train_resnet_mlp(
 
         if val_loss < best_val_loss:
             best_val_loss = val_loss
-            best_state = model.state_dict()
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
     if best_state is not None:
         model.load_state_dict(best_state)
@@ -591,199 +310,134 @@ def resnet_predict(model, device, X):
     return preds
 
 
-# ----------------- main -----------------
+def resnet_predict_proba(model, device, X, batch_size=4096):
+    model.eval()
+    probabilities = []
+    with torch.no_grad():
+        for start in range(0, len(X), batch_size):
+            values = torch.from_numpy(X[start:start + batch_size].astype(np.float32)).to(device)
+            probabilities.append(torch.sigmoid(model(values)).cpu().numpy())
+    return np.concatenate(probabilities)
+
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--npz", type=Path, required=True, help="Input .npz with embeddings, labels, ids, split(optional)")
-    ap.add_argument("--use-xn", action="store_true", help="Use 'Xn' instead of 'X' if present")
-    ap.add_argument(
-        "--models",
-        nargs="+",
-        default=["logreg", "xgb"],
-        choices=["logreg", "linear_svm", "knn", "xgb", "resnet"],
-        help="Which models to train",
-    )
-    ap.add_argument("--project-level", action="store_true",
-                    help="Also compute project-level metrics with any-slice-bad aggregation")
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--npz", type=Path, required=True)
+    ap.add_argument("--output-dir", type=Path)
+    ap.add_argument("--use-xn", action="store_true")
+    ap.add_argument("--split-policy", choices=("pair", "project"), default="pair")
+    ap.add_argument("--models", nargs="+", choices=("logreg", "knn", "xgb", "resnet"), default=["logreg", "xgb"])
+    ap.add_argument("--project-level", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
-
-    # ResNet-specific hyperparams
+    ap.add_argument("--device", choices=("cpu", "cuda"))
     ap.add_argument("--resnet-epochs", type=int, default=20)
     ap.add_argument("--resnet-batch-size", type=int, default=256)
     ap.add_argument("--resnet-hidden-dim", type=int, default=512)
     ap.add_argument("--resnet-blocks", type=int, default=2)
     ap.add_argument("--resnet-lr", type=float, default=1e-3)
     ap.add_argument("--resnet-weight-decay", type=float, default=1e-4)
-
-    # kNN-specific params
     ap.add_argument("--knn-k", type=int, default=5)
-
-    # prediction CSV
-    ap.add_argument("--pred-csv", type=Path, default=None,
-                    help="Optional path to CSV file to append test predictions (slice & project levels)")
-
+    ap.add_argument("--logreg-max-iter", type=int, default=10000)
+    ap.add_argument("--xgb-num-boost-round", type=int, default=1000)
+    ap.add_argument("--xgb-early-stopping-rounds", type=int, default=50)
+    ap.add_argument("--calibrate-threshold", action="store_true")
+    ap.add_argument("--threshold-metric", choices=("f1", "mcc"), default="f1")
+    ap.add_argument("--threshold-level", choices=("slice", "project"), default="project")
+    ap.add_argument("--threshold-fpr-max", type=float)
+    ap.add_argument("--threshold-steps", type=int, default=200)
+    ap.add_argument("--pred-csv", type=Path, help="Combined test decisions; continuous scores also always saved per model")
+    ap.add_argument("--grid-json", type=Path, help="Optional JSON parameter grid selected by validation F1; see examples/classical_grid.json")
+    ap.add_argument("--selection-level", choices=("slice", "project"), default="project",
+                    help="Validation F1 aggregation level for --grid-json")
     args = ap.parse_args()
-
-    # ----- Load npz -----
-    data = np.load(args.npz, allow_pickle=True)
-    files = set(data.files)
-    print(f"[+] Loaded {args.npz} with fields: {sorted(files)}")
-
-    # pick X/Xn
-    if args.use_xn and "Xn" in files:
-        X = data["Xn"]
-        print("[+] Using 'Xn' as features.")
-    elif "X" in files:
-        X = data["X"]
-        print("[+] Using 'X' as features.")
-    else:
-        raise ValueError("Neither 'X' nor 'Xn' found in npz.")
-
-    y_raw = data["y"]
-    ids = data["ids"]
-    print(f"[+] X shape: {X.shape}, y shape: {y_raw.shape}, ids: {ids.shape}")
-
-    # normalize labels to "Good"/"Bad"
-    y_str = np.array([normalize_label(lbl) for lbl in y_raw], dtype=object)
-
-    # splits
-    if "split" in files:
-        split_arr = data["split"]
-        splits = make_splits_from_array(split_arr, y_str)
-        if splits is None:
-            idx_train, idx_val, idx_test = make_random_splits(y_str, seed=args.seed)
+    if args.threshold_fpr_max is not None and not args.calibrate_threshold:
+        ap.error("--threshold-fpr-max requires --calibrate-threshold")
+    if args.grid_json is not None:
+        from lapse.classify.grid_selection import run_grid
+        return run_grid(args)
+    random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
+    if torch.cuda.is_available(): torch.cuda.manual_seed_all(args.seed)
+    data = load_embeddings(args.npz, use_xn=args.use_xn, split_policy=args.split_policy)
+    masks = {split: np.where(data["split"] == split)[0] for split in ("train", "val", "test")}
+    train, val, test = (masks[s] for s in ("train", "val", "test"))
+    X, y = data["X"], data["y"]
+    if set(y[train].tolist()) != {0, 1}:
+        raise ValueError("Training local targets must include both classes")
+    for split in ("val", "test"):
+        if args.project_level and set(data["project_y"][masks[split]].tolist()) != {0, 1}:
+            raise ValueError(f"{split} project labels must include both classes for comparison metrics")
+    out = args.output_dir or (args.pred_csv.parent / "classifiers" if args.pred_csv else args.npz.parent / "classifiers")
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise FileExistsError(f"Classifier output directory must be new or empty: {out}")
+    if args.pred_csv is not None and args.pred_csv.exists():
+        raise FileExistsError(f"Refusing to overwrite existing predictions: {args.pred_csv}")
+    out.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    with args.npz.open("rb") as handle:
+        for block in iter(lambda: handle.read(8 * 1024 * 1024), b""): digest.update(block)
+    config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
+    config.update(input_npz_sha256=digest.hexdigest(), project_truth="explicit project_y", project_score="max probability",
+                  threshold_candidates="uniform grid plus observed validation probabilities and all-negative boundary")
+    (out / "run_config.json").write_text(json.dumps(config, indent=2) + "\n")
+    combined = []
+    for name in dict.fromkeys(args.models):
+        model_out = out / name; model_out.mkdir(parents=True, exist_ok=True)
+        if name == "logreg":
+            model = train_logreg(X[train], y[train], max_iter=args.logreg_max_iter)
+            predict = lambda values: model.predict_proba(values)[:, 1]
+            joblib.dump(model, model_out / "classifier.joblib")
+        elif name == "knn":
+            if not 1 <= args.knn_k <= len(train): raise ValueError("knn-k must be between 1 and training row count")
+            model = train_knn(X[train], y[train], n_neighbors=args.knn_k)
+            predict = lambda values: model.predict_proba(values)[:, 1]
+            joblib.dump(model, model_out / "classifier.joblib")
+        elif name == "xgb":
+            model = train_xgb(X[train], y[train], X[val], y[val], args.xgb_num_boost_round,
+                              args.xgb_early_stopping_rounds, seed=args.seed)
+            predict = lambda values: xgb_predict_with_best_iter(model, xgb.DMatrix(values))
+            model.save_model(model_out / "classifier.json")
         else:
-            idx_train, idx_val, idx_test = splits
-        print(f"[+] Using provided split array. Sizes: "
-              f"train={len(idx_train)}, val={len(idx_val)}, test={len(idx_test)}")
-    else:
-        idx_train, idx_val, idx_test = make_random_splits(y_str, seed=args.seed)
-        print(f"[+] No split array found; using random stratified splits. Sizes: "
-              f"train={len(idx_train)}, val={len(idx_val)}, test={len(idx_test)}")
-
-    X_train, X_val, X_test = X[idx_train], X[idx_val], X[idx_test]
-    y_train_str, y_val_str, y_test_str = y_str[idx_train], y_str[idx_val], y_str[idx_test]
-    ids_train, ids_val, ids_test = ids[idx_train], ids[idx_val], ids[idx_test]
-
-    y_train_int = labels_to_int(y_train_str)
-    y_val_int   = labels_to_int(y_val_str)
-    y_test_int  = labels_to_int(y_test_str)
-
-    # ----- Logistic Regression -----
-    if "logreg" in args.models:
-        print("\n[+] Training Logistic Regression...")
-        logreg = train_logreg(X_train, y_train_int)
-
-        y_pred_test_int = logreg.predict(X_test)
-        y_pred_test_str = np.where(y_pred_test_int == 1, "Bad", "Good")
-
-        print_metrics("Logistic Regression (slice-level)", y_test_str, y_pred_test_str)
-        save_predictions(args.pred_csv, "logreg", "slice", ids_test, y_test_str, y_pred_test_str)
-
-        if args.project_level:
-            proj_ids, y_true_proj, y_pred_proj = aggregate_project_level(
-                ids_test, y_test_str, y_pred_test_str
-            )
-            print_metrics("Logistic Regression (project-level)", y_true_proj, y_pred_proj)
-            save_predictions(args.pred_csv, "logreg", "project", proj_ids, y_true_proj, y_pred_proj)
-
-    # ----- Linear SVM -----
-    if "linear_svm" in args.models:
-        print("\n[+] Training Linear SVM...")
-        svm = train_linear_svm(X_train, y_train_int)
-
-        y_pred_test_int = svm.predict(X_test)
-        y_pred_test_str = np.where(y_pred_test_int == 1, "Bad", "Good")
-
-        print_metrics("Linear SVM (slice-level)", y_test_str, y_pred_test_str)
-        save_predictions(args.pred_csv, "linear_svm", "slice", ids_test, y_test_str, y_pred_test_str)
-
-        if args.project_level:
-            proj_ids, y_true_proj, y_pred_proj = aggregate_project_level(
-                ids_test, y_test_str, y_pred_test_str
-            )
-            print_metrics("Linear SVM (project-level)", y_true_proj, y_pred_proj)
-            save_predictions(args.pred_csv, "linear_svm", "project", proj_ids, y_true_proj, y_pred_proj)
-
-    # ----- kNN -----
-    if "knn" in args.models:
-        print("\n[+] Training kNN...")
-        knn = train_knn(X_train, y_train_int, n_neighbors=args.knn_k)
-
-        y_pred_test_int = knn.predict(X_test)
-        y_pred_test_str = np.where(y_pred_test_int == 1, "Bad", "Good")
-
-        print_metrics(f"kNN (k={args.knn_k}, slice-level)", y_test_str, y_pred_test_str)
-        save_predictions(args.pred_csv, f"knn_k={args.knn_k}", "slice", ids_test, y_test_str, y_pred_test_str)
-
-        if args.project_level:
-            proj_ids, y_true_proj, y_pred_proj = aggregate_project_level(
-                ids_test, y_test_str, y_pred_test_str
-            )
-            print_metrics(f"kNN (k={args.knn_k}, project-level)", y_true_proj, y_pred_proj)
-            save_predictions(args.pred_csv, f"knn_k={args.knn_k}", "project", proj_ids, y_true_proj, y_pred_proj)
-
-    # ----- XGBoost -----
-    if "xgb" in args.models:
-        if not HAVE_XGB:
-            print("[!] Skipping XGBoost: xgboost is not installed.")
-        else:
-            print("\n[+] Training XGBoost with imbalance handling + threshold tuning...")
-            bst = train_xgb(X_train, y_train_int, X_val=X_val, y_val_int=y_val_int)
-
-            dval  = xgb.DMatrix(X_val)
-            dtest = xgb.DMatrix(X_test)
-            y_proba_val  = xgb_predict_with_best_iter(bst, dval)
-            y_proba_test = xgb_predict_with_best_iter(bst, dtest)
-
-
-            thr, best_val = find_best_threshold(y_val_int, y_proba_val, metric="mcc")
-            print(f"[xgb] Best val MCC={best_val:.4f} at threshold={thr:.4f}")
-
-            y_pred_test_int = (y_proba_test >= thr).astype(np.int64)
-            y_pred_test_str = np.where(y_pred_test_int == 1, "Bad", "Good")
-
-            print_metrics("XGBoost (slice-level)", y_test_str, y_pred_test_str)
-            save_predictions(args.pred_csv, "xgb", "slice", ids_test, y_test_str, y_pred_test_str)
-
+            model, device = train_resnet_mlp(X[train], y[train], X[val], y[val],
+                epochs=args.resnet_epochs, batch_size=args.resnet_batch_size, hidden_dim=args.resnet_hidden_dim,
+                num_blocks=args.resnet_blocks, lr=args.resnet_lr, weight_decay=args.resnet_weight_decay,
+                device_name=args.device)
+            predict = lambda values: resnet_predict_proba(model, device, values)
+            torch.save({"state_dict": {k: v.cpu() for k,v in model.state_dict().items()},
+                        "input_dim": X.shape[1], "hidden_dim": args.resnet_hidden_dim, "num_blocks": args.resnet_blocks},
+                       model_out / "classifier.pt")
+        scores = {split: predict(X[masks[split]]) for split in ("val", "test")}
+        for values in scores.values():
+            if not np.isfinite(values).all(): raise ValueError(f"{name}: nonfinite model scores")
+        threshold = .5
+        selection_metrics = None
+        if args.calibrate_threshold:
+            truth, probabilities = y[val], scores["val"]
+            if args.threshold_level == "project":
+                _, truth, probabilities = aggregate_project_scores(data["projects"][val], data["project_y"][val], probabilities)
+            threshold, selection_metrics = find_best_threshold(truth, probabilities,
+                metric=args.threshold_metric, num_steps=args.threshold_steps, fpr_max=args.threshold_fpr_max)
+        report = {"threshold": threshold, "selection_split": "val" if args.calibrate_threshold else None,
+                  "selection_level": args.threshold_level, "selection_metrics": selection_metrics, "splits": {}}
+        for split in ("val", "test"):
+            indices = masks[split]; score = scores[split]; prediction = (score >= threshold).astype(int)
+            write_scores(model_out / f"{split}_slice_scores.csv", data["ids"][indices], data["projects"][indices], y[indices], score, threshold)
+            report["splits"][split] = {"slice": metrics(y[indices], prediction)}
+            if split == "test":
+                combined.extend([name,"slice",row_id,project,int(label),int(pred),int(label==pred)]
+                    for row_id,project,label,pred in zip(data["ids"][indices],data["projects"][indices],y[indices],prediction))
             if args.project_level:
-                proj_ids, y_true_proj, y_pred_proj = aggregate_project_level(
-                    ids_test, y_test_str, y_pred_test_str
-                )
-                print_metrics("XGBoost (project-level)", y_true_proj, y_pred_proj)
-                save_predictions(args.pred_csv, "xgb", "project", proj_ids, y_true_proj, y_pred_proj)
-
-
-    # ----- ResNet-style MLP -----
-    if "resnet" in args.models:
-        if not HAVE_TORCH:
-            print("[!] Skipping ResNet MLP: PyTorch not installed.")
-        else:
-            print("\n[+] Training ResNet-style MLP...")
-            model, device = train_resnet_mlp(
-                X_train, y_train_int,
-                X_val,   y_val_int,
-                epochs=args.resnet_epochs,
-                batch_size=args.resnet_batch_size,
-                hidden_dim=args.resnet_hidden_dim,
-                num_blocks=args.resnet_blocks,
-                lr=args.resnet_lr,
-                weight_decay=args.resnet_weight_decay,
-            )
-
-            y_pred_test_int = resnet_predict(model, device, X_test)
-            y_pred_test_str = np.where(y_pred_test_int == 1, "Bad", "Good")
-
-            print_metrics("ResNet-MLP (slice-level)", y_test_str, y_pred_test_str)
-            save_predictions(args.pred_csv, "resnet", "slice", ids_test, y_test_str, y_pred_test_str)
-
-            if args.project_level:
-                proj_ids, y_true_proj, y_pred_proj = aggregate_project_level(
-                    ids_test, y_test_str, y_pred_test_str
-                )
-                print_metrics("ResNet-MLP (project-level)", y_true_proj, y_pred_proj)
-                save_predictions(args.pred_csv, "resnet", "project", proj_ids, y_true_proj, y_pred_proj)
+                projects, truth, probabilities = aggregate_project_scores(data["projects"][indices], data["project_y"][indices], score)
+                write_scores(model_out / f"{split}_project_scores.csv", projects, projects, truth, probabilities, threshold)
+                predicted = (probabilities >= threshold).astype(int)
+                report["splits"][split]["project"] = metrics(truth, predicted)
+                if split == "test": combined.extend([name,"project",p,p,int(t),int(q),int(t==q)] for p,t,q in zip(projects,truth,predicted))
+        (model_out / "metrics.json").write_text(json.dumps(report, indent=2) + "\n")
+        print(name, json.dumps(report["splits"]["test"], sort_keys=True))
+    if args.pred_csv:
+        args.pred_csv.parent.mkdir(parents=True, exist_ok=True)
+        with args.pred_csv.open("w", newline="", encoding="utf-8") as handle:
+            writer=csv.writer(handle);writer.writerow(["model","level","id","project","y_true","y_pred","correct"]);writer.writerows(combined)
+    print(f"Saved fitted models, validation/test scores, metrics and configuration to {out}")
 
 
 if __name__ == "__main__":

@@ -14,8 +14,8 @@ For every project subdirectory under ROOT:
     }
 
 Target assignment:
-- Prefer project name suffix: `_bad` -> 1, `_good` -> 0
-- If neither suffix exists, fall back to GOOD/BAD function-name regex rules.
+- Require project name suffix: `_bad` -> 1, `_good` -> 0.
+- Emit explicit target_project, pair_id and side; reject unknown suffixes.
 
 Notes:
 - Anonymization replaces identifiers containing "good" or "bad" with stable random tokens per project.
@@ -29,6 +29,7 @@ import random
 import string
 import clang.cindex
 from clang.cindex import Config
+from juliet_validation import project_metadata
 
 # ----- libclang initialization -----
 libclang_path = os.environ.get('LIBCLANG_PATH')
@@ -48,22 +49,6 @@ else:
             Config.set_library_file(p)
             break
 
-# ----- Patterns -----
-BAD_PATTERNS = [
-    r'^(CWE.*_)?bad$',
-    r'(CWE.+_*)+bad',
-    r'(CWE.+_*)badSource(_[a-z])?',
-    r'(CWE.+_*)badSink(_[a-z])?',
-]
-GOOD_PATTERNS = [
-    r'^(CWE.*_)?good$',
-    r'(CWE.*_)+good',
-    r'good(\d+|G2B\d*|B2G\d*)',
-    r'(CWE.+_*)good(G2B\d*|B2G\d*)?Source(_[a-z])?',
-    r'(CWE.+_*)good(G2B\d*|B2G\d*)?Sink(_[a-z])?',
-]
-BAD_REGEX = [re.compile(p) for p in BAD_PATTERNS]
-GOOD_REGEX = [re.compile(p) for p in GOOD_PATTERNS]
 COMMENT_PATTERN = re.compile(r'//.*?$|/\*.*?\*/', re.DOTALL | re.MULTILINE)
 TOKEN_RE = re.compile(r'\b[A-Za-z_][A-Za-z0-9_]*\b')
 
@@ -100,27 +85,8 @@ def extract_functions(source_path):
     return funcs
 
 
-def target_from_project(project_name: str):
-    n = project_name.lower()
-    if n.endswith('_bad'):
-        return 1
-    if n.endswith('_good'):
-        return 0
-    return None
-
-
-def determine_target_from_func(func_name: str):
-    for rx in BAD_REGEX:
-        if rx.search(func_name):
-            return 1
-    for rx in GOOD_REGEX:
-        if rx.search(func_name):
-            return 0
-    return 0
-
-
 def anonymize_body(body):
-    identifiers = set(re.findall(r'\b[A-Za-z_][A-Za-z0-9_]*\b', body))
+    identifiers = sorted(set(re.findall(r'\b[A-Za-z_][A-Za-z0-9_]*\b', body)))
     for ident in identifiers:
         if 'good' in ident.lower() or 'bad' in ident.lower():
             if ident not in name_replacement_map:
@@ -135,7 +101,7 @@ def process_project_base_only(proj_path: str, project: str, out_file):
     # Reset mapping per project for stable, local anonymization
     name_replacement_map.clear()
 
-    hint = target_from_project(project)
+    metadata = project_metadata(project)
     idx = 0
 
     # Base-directory only: listdir, not os.walk
@@ -160,11 +126,14 @@ def process_project_base_only(proj_path: str, project: str, out_file):
         for func_name, body in funcs:
             idx += 1
             sanitized = anonymize_body(body).strip()
-            target = hint if hint is not None else determine_target_from_func(func_name)
+            target = metadata["target"]
             out_file.write(json.dumps({
                 "project": project,
                 "function_name": func_name,
                 "target": target,
+                "target_project": metadata["target_project"],
+                "pair_id": metadata["pair_id"],
+                "side": metadata["side"],
                 "func": sanitized,
                 "idx": idx,
             }) + "\n")
@@ -173,9 +142,13 @@ def process_project_base_only(proj_path: str, project: str, out_file):
         print(f"Notice: {project} had no functions in base .c/.cpp files.")
 
 
-def main(root_dir: str, output_path: str):
+def main(root_dir: str, output_path: str, seed=42):
+    random.seed(seed)
+    projects = [name for name in sorted(os.listdir(root_dir)) if os.path.isdir(os.path.join(root_dir, name))]
+    for project in projects:
+        project_metadata(project)
     with open(output_path, 'w') as out_file:
-        for project in sorted(os.listdir(root_dir)):
+        for project in projects:
             proj_path = os.path.join(root_dir, project)
             if not os.path.isdir(proj_path):
                 continue
@@ -187,5 +160,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Generate JSONL: per-function entries from base directory .c/.cpp files only (ignoring snippets).')
     parser.add_argument('root_dir', help='Directory with project subdirectories')
     parser.add_argument('-o', '--output', default='master_base_only.jsonl', help='Output JSONL path')
+    parser.add_argument("--seed", type=int, default=42, help="Seed for deterministic identifier anonymization.")
     args = parser.parse_args()
-    main(args.root_dir, args.output)
+    main(args.root_dir, args.output, args.seed)

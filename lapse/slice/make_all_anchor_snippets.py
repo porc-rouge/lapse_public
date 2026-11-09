@@ -46,6 +46,12 @@ def parse_args() -> argparse.Namespace:
             "If omitted, defaults to the provided root_dir."
         ),
     )
+    p.add_argument(
+        "--max-locs",
+        type=int,
+        default=0,
+        help="Optional cap on source locations per sample; 0 (default) preserves all selected locations.",
+    )
     return p.parse_args()
 
 
@@ -171,13 +177,14 @@ def build_combined_snippet(
     out_path: Path,
     source_root: Path,
     sample_dir: Path,
+    max_locs: int,
 ):
     """
     For each (file,line) in locs:
       - Try to resolve the source file as:
           1) sample_dir / fn
           2) source_root / fn
-          3) (as last resort) fn resolved from CWD
+        Preserve directory components; never guess by basename or CWD.
       - Read the real source line.
       - Strip comments.
       - Skip empty lines after stripping.
@@ -191,33 +198,24 @@ def build_combined_snippet(
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     written_lines = 0
+    if max_locs is not None and max_locs > 0 and len(locs) > max_locs:
+        print(f"[WARN]   Capping locations: {len(locs)} -> {max_locs}")
+        locs = locs[:max_locs]
 
     # We reset block-comment state per file; comments don't span files.
     current_file: Optional[Path] = None
     in_block_comment = False
+    file_cache = {}
 
     with out_path.open("w") as out:
         for fn, ln in locs:
-            # --- NEW: smarter path resolution ---
             fpath = Path(fn)
-
-            # If Joern stored just "CWE762_...cpp", we want:
-            #   1) <sample_dir>/CWE762_...cpp
-            #   2) <source_root>/CWE762_...cpp
-            # rather than <root>/CWE762_...cpp only.
             if not fpath.is_absolute():
-                # try sample_dir first
-                candidate1 = sample_dir / fpath.name
+                candidate1 = sample_dir / fpath
                 if candidate1.is_file():
                     fpath = candidate1
                 else:
-                    # then try relative to source_root
-                    candidate2 = source_root / fpath
-                    if candidate2.is_file():
-                        fpath = candidate2
-                    else:
-                        # last resort: resolve from CWD
-                        fpath = fpath.resolve()
+                    fpath = source_root / fpath
 
             if not fpath.is_file():
                 print(f"[WARNING]   Source file not found for slice entry {fn}:{ln} → tried {fpath}", file=sys.stderr)
@@ -229,8 +227,12 @@ def build_combined_snippet(
                 in_block_comment = False
 
             try:
-                with fpath.open("r", encoding="utf-8", errors="ignore") as src:
-                    lines = src.readlines()
+                if fpath in file_cache:
+                    lines = file_cache[fpath]
+                else:
+                    with fpath.open("r", encoding="utf-8", errors="ignore") as src:
+                        lines = src.readlines()
+                    file_cache[fpath] = lines
             except Exception as e:
                 print(f"[WARNING]   Could not read {fpath}: {e}", file=sys.stderr)
                 continue
@@ -258,6 +260,7 @@ def process_sample_dir(
     snippets_dir_name: str,
     combined_name: str,
     source_root: Path,
+    max_locs: int,
 ):
     jsonl_path = sample_dir / jsonl_name
     if not jsonl_path.is_file():
@@ -279,7 +282,7 @@ def process_sample_dir(
     locs = choose_locs(slices)
     snippets_dir = sample_dir / snippets_dir_name
     out_path = snippets_dir / combined_name
-    build_combined_snippet(locs, out_path, source_root, sample_dir)
+    build_combined_snippet(locs, out_path, source_root, sample_dir, max_locs)
 
 
 def main():
@@ -309,6 +312,7 @@ def main():
                 snippets_dir_name=args.snippets_dir_name,
                 combined_name=args.combined_name,
                 source_root=source_root,
+                max_locs=args.max_locs,
             )
 
     print(f"[INFO] Done. Found {count_samples} sample dirs with {args.jsonl_name}.")

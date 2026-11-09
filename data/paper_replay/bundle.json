@@ -1,0 +1,295 @@
+{
+  "datasets": {
+    "cvefixes_full": {
+      "description": "Primary full-function cohorts for CVEfixes dual-view and slice-gated runs.",
+      "manifest": "splits/cvefixes_full.csv.gz",
+      "split_policy": "pair",
+      "splits": {
+        "test": {
+          "negative": 689,
+          "positive": 698,
+          "project_labels_sha256": "dfb7cea314c4d777672037bb30bd0f3c3ccb186f55d2b9837babee2ace7c2911",
+          "projects": 1387
+        },
+        "train": {
+          "negative": 2009,
+          "positive": 2045,
+          "project_labels_sha256": "f817d73a58e6f074a29f9ad13da698c935672a345eeb58968a1add51de7a6cdb",
+          "projects": 4054
+        },
+        "val": {
+          "negative": 675,
+          "positive": 681,
+          "project_labels_sha256": "f97886e7379b06a22f1bdf9d56dd9803c7ef821230169b2fc2d98a70011910e2",
+          "projects": 1356
+        }
+      }
+    },
+    "cvefixes_slices": {
+      "description": "Slice-only primary and graph-slice auxiliary coverage; membership differs from the full view.",
+      "manifest": "splits/cvefixes_slices.csv.gz",
+      "split_policy": "pair",
+      "splits": {
+        "test": {
+          "negative": 689,
+          "positive": 689,
+          "project_labels_sha256": "c63f16f12a4939d0df1ec3b57acf16e37785768f9ba6ef3ad6622e8f04961970",
+          "projects": 1378
+        },
+        "train": {
+          "negative": 2035,
+          "positive": 2032,
+          "project_labels_sha256": "a6a80852c2bc732568fb6b0b483c08c84b4a43089be08a0a3aad55a0f84a7dbc",
+          "projects": 4067
+        },
+        "val": {
+          "negative": 682,
+          "positive": 683,
+          "project_labels_sha256": "d82d43cacf88c7db93207314ddc774e765a33ff8a191a56384e0e0223d9976ea",
+          "projects": 1365
+        }
+      }
+    },
+    "juliet_full_functions": {
+      "description": "Full-Juliet project assignments; good/bad variants may occur in different splits.",
+      "manifest": "splits/juliet_full_functions.csv.gz",
+      "split_policy": "project",
+      "splits": {
+        "test": {
+          "negative": 6461,
+          "positive": 6349,
+          "project_labels_sha256": "ccea1e5e03490d3842267d61747af814d5f093c007ca77ac204c9e89cff9176c",
+          "projects": 12810
+        },
+        "train": {
+          "negative": 51198,
+          "positive": 51283,
+          "project_labels_sha256": "7b9f4fd455c3cc2625685c27bdc95273467ae9185db665931d4943513db3ea46",
+          "projects": 102481
+        },
+        "val": {
+          "negative": 6344,
+          "positive": 6467,
+          "project_labels_sha256": "b4139a7213e8b199e435a4725ad4059378bd68bc79841ad11d25237eb613fb30",
+          "projects": 12811
+        }
+      }
+    },
+    "juliet_full_slices": {
+      "description": "Full-Juliet project assignments; good/bad variants may occur in different splits.",
+      "manifest": "splits/juliet_full_slices.csv.gz",
+      "split_policy": "project",
+      "splits": {
+        "test": {
+          "negative": 6455,
+          "positive": 6355,
+          "project_labels_sha256": "a04a1ab2a39b4f787e50b70a171ef064221e782c3e385c69a1d431a4e6c5f5f1",
+          "projects": 12810
+        },
+        "train": {
+          "negative": 51210,
+          "positive": 51273,
+          "project_labels_sha256": "a0c228ec8e7767f74ccd23088a939796ffc401bdea2427a407d8baf051be383b",
+          "projects": 102483
+        },
+        "val": {
+          "negative": 6340,
+          "positive": 6471,
+          "project_labels_sha256": "f1002c4e10b92e63e45ddc40f00ed9e7b1630b901806f5c1eeab56f48c95421a",
+          "projects": 12811
+        }
+      }
+    },
+    "juliet_matched": {
+      "description": "Shared root-disjoint Juliet training/validation/test membership before the 822-project scoring filter.",
+      "manifest": "splits/juliet_matched.csv.gz",
+      "split_policy": "pair",
+      "splits": {
+        "test": {
+          "negative": 465,
+          "positive": 465,
+          "project_labels_sha256": "471303423bb3d3c287a20ddd91cad14853b148c3706ab4894c75e99340b0afa3",
+          "projects": 930
+        },
+        "train": {
+          "negative": 3740,
+          "positive": 3740,
+          "project_labels_sha256": "02d5be59a2a440647df9fb4dbb0696c9823d2f99d55187da0e77708d4018b769",
+          "projects": 7480
+        },
+        "val": {
+          "negative": 467,
+          "positive": 467,
+          "project_labels_sha256": "349f658314fbd3bdae0db5c5223ac479545a86fcb2061fbfa15efa2e9161a161",
+          "projects": 934
+        }
+      }
+    }
+  },
+  "juliet_scoring_filter": {
+    "file": "juliet_822_projects.csv",
+    "projects": 822
+  },
+  "juliet_shared_root_maps": [
+    {
+      "file": "splits/juliet_shared_train_map.csv.gz",
+      "split": "train",
+      "uncompressed_bytes": 6465858,
+      "uncompressed_sha256": "c9c1f3a8c83056af9703ab5de7e1768c542379404116211ad1c28d3108b5b1d0"
+    },
+    {
+      "file": "splits/juliet_shared_val_map.csv.gz",
+      "split": "val",
+      "uncompressed_bytes": 795655,
+      "uncompressed_sha256": "ee0c9a6147e7d00c047b3db6110bda036f4715f6c76d42b9b67060506bff11a5"
+    },
+    {
+      "file": "splits/juliet_shared_test_map.csv.gz",
+      "split": "test",
+      "uncompressed_bytes": 791833,
+      "uncompressed_sha256": "7c2b8a051ecda7e20a50f450cd502bf188cb701f8bbab83f69bf963bb3425034"
+    }
+  ],
+  "paper": "LAPSE_camera_ready.pdf",
+  "paper_sha256": "d43f75cf47b08256f203f2a6101a77f98b45607c47b51d2207f5756a3a334ac9",
+  "runs": [
+    {
+      "auxiliary_dataset": null,
+      "caps": [
+        0.25,
+        0.3,
+        0.4,
+        0.5
+      ],
+      "directory": "runs/cvefixes_slice_only",
+      "id": "cvefixes_slice_only",
+      "paper_tables": [
+        10,
+        11
+      ],
+      "primary_dataset": "cvefixes_slices",
+      "scoring_filter": null
+    },
+    {
+      "auxiliary_dataset": "cvefixes_slices",
+      "caps": [
+        0.25,
+        0.3,
+        0.4,
+        0.5
+      ],
+      "directory": "runs/cvefixes_dual_view",
+      "id": "cvefixes_dual_view",
+      "paper_tables": [
+        10,
+        11
+      ],
+      "primary_dataset": "cvefixes_full",
+      "scoring_filter": null
+    },
+    {
+      "auxiliary_dataset": "cvefixes_slices",
+      "caps": [
+        0.25,
+        0.3,
+        0.4,
+        0.5
+      ],
+      "directory": "runs/cvefixes_slice_gated",
+      "id": "cvefixes_slice_gated",
+      "paper_tables": [
+        4,
+        10,
+        11
+      ],
+      "primary_dataset": "cvefixes_full",
+      "scoring_filter": null
+    },
+    {
+      "auxiliary_dataset": "juliet_matched",
+      "caps": [
+        1.0
+      ],
+      "directory": "runs/juliet_matched_slice_gated",
+      "id": "juliet_matched_slice_gated",
+      "paper_tables": [
+        3
+      ],
+      "primary_dataset": "juliet_matched",
+      "scoring_filter": "juliet_822_projects.csv"
+    },
+    {
+      "auxiliary_dataset": "juliet_full_slices",
+      "caps": [
+        1.0
+      ],
+      "directory": "runs/juliet_full_slice_gated",
+      "id": "juliet_full_slice_gated",
+      "paper_tables": [
+        4
+      ],
+      "primary_dataset": "juliet_full_functions",
+      "scoring_filter": null
+    }
+  ],
+  "schema_version": 1,
+  "source_records": [
+    {
+      "bytes": 116873,
+      "name": "cvefixes_slice_only/val_project_scores.csv",
+      "sha256": "6e01fb4147cc094f0ebfeedcc14cefb29696fbc84f16ca56ea9d1a00480e0583"
+    },
+    {
+      "bytes": 117949,
+      "name": "cvefixes_slice_only/test_project_scores.csv",
+      "sha256": "34e86a56615aa0b0f8e694849ec97f8616f586be21910b9d9fe97a536b0ef4c2"
+    },
+    {
+      "bytes": 112465,
+      "name": "cvefixes_dual_view/val_project_scores.csv",
+      "sha256": "09687575ea62ab4073bf9f80ec68ca5f550ab1694c7e6788229dc7e30b4fb4eb"
+    },
+    {
+      "bytes": 114822,
+      "name": "cvefixes_dual_view/test_project_scores.csv",
+      "sha256": "7f2b25afa91c4b551c20016562bfdca77becf3d731b555549ca9b7e03c88e296"
+    },
+    {
+      "bytes": 115590,
+      "name": "cvefixes_slice_gated/val_project_scores.csv",
+      "sha256": "a3ede0e200046cf850bc45799d3ca3e1f113534a510954baa03485949828c326"
+    },
+    {
+      "bytes": 118266,
+      "name": "cvefixes_slice_gated/test_project_scores.csv",
+      "sha256": "7104d2e89d223c187f154edd9f43a66df227c588f213bb6d97e25cbc26bb8e37"
+    },
+    {
+      "bytes": 83909,
+      "name": "juliet_matched_slice_gated/val_project_scores.csv",
+      "sha256": "3d6f88da7aa56278705e5045160532ba56dc94c91d864d7c3468ac96c1ae91f1"
+    },
+    {
+      "bytes": 83431,
+      "name": "juliet_matched_slice_gated/test_project_scores.csv",
+      "sha256": "59dcaf551ea9b9c969488a2287da6a34af1ee0a8520d672d09cde078e554b8e1"
+    },
+    {
+      "bytes": 1092946,
+      "name": "juliet_full_slice_gated/val_project_scores.csv",
+      "sha256": "c90693f09b64a448cb8e44d40204e02887875bfddcb385187597dc831a9637fe"
+    },
+    {
+      "bytes": 1093098,
+      "name": "juliet_full_slice_gated/test_project_scores.csv",
+      "sha256": "578bfa6e39543bc807aa17a51e5cca26b3ae85c17d6ea727972dab7f69a2ab79"
+    }
+  ],
+  "threshold_protocol": {
+    "candidates": "uniform grid plus observed validation scores",
+    "objective": "maximum validation F1 subject to FPR cap",
+    "steps": 200,
+    "test_used_for_selection": false,
+    "ties": "lower FPR, then first ascending threshold"
+  }
+}

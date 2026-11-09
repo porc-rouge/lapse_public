@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+license: MIT
+message: "If you use LAPSE in research, please cite the accompanying LAPSE paper."
+title: "LAPSE: Guided Program-Slice Representations for Project-Level Vulnerability Triage"
+authors:
+  - family-names: Gonzalez
+    given-names: Leon
+    orcid: "https://orcid.org/0009-0009-7061-6306"
+  - family-names: Cao
+    given-names: Yinzhi
+    orcid: "https://orcid.org/0000-0002-9618-4830"

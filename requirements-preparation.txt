@@ -1,0 +1,6 @@
+# Optional raw-source preparation dependencies, in addition to requirements.txt.
+# Joern/joern-parse and a working libclang shared library are external tools.
+openai>=2,<3
+tiktoken>=0.7,<1
+libclang>=18,<19
+# portkey-ai is only needed for an explicitly configured optional second pass.

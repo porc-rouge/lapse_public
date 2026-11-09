@@ -62,9 +62,12 @@ def compute_metrics(y_true, y_pred):
     y_pred = np.array(list(y_pred), dtype=object)
 
     # Map Good/Bad to 0/1
-    mapping = {"Good": 0, "Bad": 1}
-    y_true_int = np.array([mapping[v] for v in y_true], dtype=int)
-    y_pred_int = np.array([mapping[v] for v in y_pred], dtype=int)
+    mapping = {"good": 0, "bad": 1, "0": 0, "1": 1}
+    try:
+        y_true_int = np.array([mapping[str(v).lower()] for v in y_true], dtype=int)
+        y_pred_int = np.array([mapping[str(v).lower()] for v in y_pred], dtype=int)
+    except KeyError as error:
+        raise ValueError(f"Unsupported binary prediction label: {error.args[0]}") from error
 
     acc = accuracy_score(y_true_int, y_pred_int)
     f1 = f1_score(y_true_int, y_pred_int, pos_label=1)

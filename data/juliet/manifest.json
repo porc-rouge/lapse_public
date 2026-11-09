@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "dataset": "Juliet C/C++ prepared full-function and slice data",
+  "split_policy": "project",
+  "source": "NIST Software Assurance Reference Dataset (SARD), Juliet C/C++ Test Suite",
+  "source_url": "https://samate.nist.gov/SARD/test-suites/112",
+  "files": [
+    {
+      "path": "full/train.jsonl.gz",
+      "output": "full/train.jsonl",
+      "compressed_bytes": 16809632,
+      "compressed_sha256": "06148a5d9f4bcf4a04200b5f3437fad0df89328c1a8461f7136700fbb96c0749",
+      "uncompressed_bytes": 143840966,
+      "uncompressed_sha256": "32587f40afba532114d72f4b87e56472827e92af884b8c9f7c46088710a27ead",
+      "rows": 271084,
+      "projects": 102481,
+      "project_labels_sha256": "7b9f4fd455c3cc2625685c27bdc95273467ae9185db665931d4943513db3ea46"
+    },
+    {
+      "path": "full/val.jsonl.gz",
+      "output": "full/val.jsonl",
+      "compressed_bytes": 2095158,
+      "compressed_sha256": "df23703d958620c4ed8dcd40d9802717605e154164e3df4d0180e2e017edb258",
+      "uncompressed_bytes": 17976310,
+      "uncompressed_sha256": "4c1ec1c6def8b15026fd80c1154ca24453f2bd26e229fc74fdcd52092eae0e79",
+      "rows": 33770,
+      "projects": 12811,
+      "project_labels_sha256": "b4139a7213e8b199e435a4725ad4059378bd68bc79841ad11d25237eb613fb30"
+    },
+    {
+      "path": "full/test.jsonl.gz",
+      "output": "full/test.jsonl",
+      "compressed_bytes": 2098155,
+      "compressed_sha256": "c967e57704f050f08409a6055cf7a2cd22045a3cf8e19995afd20d9aec3ee3e8",
+      "uncompressed_bytes": 17950740,
+      "uncompressed_sha256": "70d49f9376d815ece62e1eb186735d6f5c54c659f7d7df5226e0a12acbe1aaf8",
+      "rows": 34003,
+      "projects": 12810,
+      "project_labels_sha256": "ccea1e5e03490d3842267d61747af814d5f093c007ca77ac204c9e89cff9176c"
+    },
+    {
+      "path": "slices/train.jsonl.gz",
+      "output": "slices/train.jsonl",
+      "compressed_bytes": 10240928,
+      "compressed_sha256": "de59f61e116adaceb5fca39869f011d319f846ad149472029ae4560623a4137e",
+      "uncompressed_bytes": 81351796,
+      "uncompressed_sha256": "8131ad629586f30a38205e32c06830d824418e4f49fcc712678d651e89d9642d",
+      "rows": 124786,
+      "projects": 102483,
+      "project_labels_sha256": "a0c228ec8e7767f74ccd23088a939796ffc401bdea2427a407d8baf051be383b"
+    },
+    {
+      "path": "slices/val.jsonl.gz",
+      "output": "slices/val.jsonl",
+      "compressed_bytes": 1282692,
+      "compressed_sha256": "8a68a2bb089a8500bf2b73a0311f37b864b5a4356b8c96ec9907b2ac9a247641",
+      "uncompressed_bytes": 10244182,
+      "uncompressed_sha256": "48f03cab5b2c989f32eece1563628369090999a619008b12bf6f9ab1b8ca3811",
+      "rows": 15712,
+      "projects": 12811,
+      "project_labels_sha256": "f1002c4e10b92e63e45ddc40f00ed9e7b1630b901806f5c1eeab56f48c95421a"
+    },
+    {
+      "path": "slices/test.jsonl.gz",
+      "output": "slices/test.jsonl",
+      "compressed_bytes": 1283096,
+      "compressed_sha256": "e4cdd059ffa086d39958a69c23ec102367434ae6dad8ac6b76ce85e41b881bbc",
+      "uncompressed_bytes": 10205598,
+      "uncompressed_sha256": "dcbe9ce6d201e58bb69c5478ad31e13b26c5bb809a0b222804e525e21a54c9a4",
+      "rows": 15582,
+      "projects": 12810,
+      "project_labels_sha256": "a04a1ab2a39b4f787e50b70a171ef064221e782c3e385c69a1d431a4e6c5f5f1"
+    }
+  ]
+}

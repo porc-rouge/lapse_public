@@ -1,0 +1,14 @@
+# Core Python dependencies. Install the appropriate PyTorch build for your
+# CPU/CUDA platform first if the default wheel is not suitable.
+numpy>=1.26,<3
+pandas>=2.1,<3
+scipy>=1.11,<2
+scikit-learn>=1.4,<2
+xgboost>=2.0,<4
+torch>=2.6,<3
+transformers==4.57.3
+accelerate>=1.0,<2
+joblib>=1.3,<2
+sentencepiece>=0.2,<1
+safetensors>=0.4,<1
+tqdm>=4.66,<5
